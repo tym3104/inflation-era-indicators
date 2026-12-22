@@ -133,13 +133,16 @@ export async function runAnalysis(env,{fetcher=fetch,now=new Date(),maxCalls=2,b
   const months=monthsOf(bundle.files).slice(-MAX_MONTHS).reverse();
   const todo=[];
   for(const m of months){
-    const stored=await env.DATA.get(KEY(m),'json'),fp=fingerprint(buildInput(bundle.files,m));
-    if(stored&&stored.fingerprint===fp)continue;
-    const failed=await env.DATA.get(FAIL_KEY(m),'json');
-    if(failed&&failed.fingerprint===fp&&now-Date.parse(failed.at)<FAILURE_COOLDOWN_MS){
-      status.skipped.push({month:m,reason:'recent_failure',failedAt:failed.at});continue;
-    }
-    todo.push({m,stored,fp});
+    // 保存済み分析・失敗記録を読めない月は、課金を増やさないよう生成を見送り、残りの月の処理を続ける。
+    try{
+      const stored=await env.DATA.get(KEY(m),'json'),fp=fingerprint(buildInput(bundle.files,m));
+      if(stored&&stored.fingerprint===fp)continue;
+      const failed=await env.DATA.get(FAIL_KEY(m),'json');
+      if(failed&&failed.fingerprint===fp&&now-Date.parse(failed.at)<FAILURE_COOLDOWN_MS){
+        status.skipped.push({month:m,reason:'recent_failure',failedAt:failed.at});continue;
+      }
+      todo.push({m,stored,fp});
+    }catch(e){status.errors.push({month:m,error:safe(`保存状態の読み取りに失敗したため生成を見送り: ${e?.message||e}`)});}
   }
   let chosen=null;
   for(const {m,stored,fp} of todo.slice(0,maxCalls)){
@@ -151,7 +154,9 @@ export async function runAnalysis(env,{fetcher=fetch,now=new Date(),maxCalls=2,b
       status.generated.push({month:m,model:rec.model});
     }catch(e){
       status.errors.push({month:m,error:safe(e)});
-      await env.DATA.put(FAIL_KEY(m),JSON.stringify({fingerprint:fp,at:now.toISOString()}),{expirationTtl:2*24*60*60});
+      // 失敗記録を保存できなくても、残りの月の処理と analysis-status の保存は続ける。
+      try{await env.DATA.put(FAIL_KEY(m),JSON.stringify({fingerprint:fp,at:now.toISOString()}),{expirationTtl:2*24*60*60});}
+      catch(e2){status.errors.push({month:m,error:safe(`失敗記録の保存に失敗: ${e2?.message||e2}`)});}
     }
   }
   status.pending=Math.max(0,todo.length-maxCalls);

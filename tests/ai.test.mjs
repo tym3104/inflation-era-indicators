@@ -130,3 +130,28 @@ test('a month whose generation failed is not retried for 24h unless new observat
  const c2=[];const st2=await runAnalysis(env2,{fetcher:fakeAnthropic({calls:c2}),bundle:{...bundle,files:f2},now:new Date(t0.getTime()+3600e3)});
  assert.deepEqual(st2.generated.map(g=>g.month),[latest]);
 });
+
+test('a failing KV write of the failure record does not stop the remaining months or the status',async()=>{
+ const env={DATA:kv(),ANTHROPIC_API_KEY:'k'};const put=env.DATA.put;
+ env.DATA.put=async(k,v)=>{if(k.startsWith('analysis-failure:'))throw Error('KV put failed');return put(k,v);};
+ // 最新月の生成（2回試行）だけ失敗し、次の月は成功する
+ const text=calls=>calls.filter(c=>c.url.endsWith('/v1/messages')).length<=2?'すみません':goodReport();
+ const st=await runAnalysis(env,{fetcher:fakeAnthropic({text}),bundle,maxCalls:2});
+ assert.deepEqual(st.generated.map(g=>g.month),[months.at(-2)]);
+ assert.deepEqual(st.errors.map(e=>e.month),[latest,latest]);assert.match(st.errors[1].error,/KV put failed/);
+ assert.equal(st.state,'partial_failure');
+ assert.deepEqual(JSON.parse(env.DATA.m.get('analysis-status')),st);
+});
+
+test('a failing KV read of the failure record skips only that month and still saves the status',async()=>{
+ const env={DATA:kv(),ANTHROPIC_API_KEY:'k'};const get=env.DATA.get;
+ env.DATA.get=async(k,t)=>{if(k===`analysis-failure:${latest}`)throw Error('KV get failed');return get(k,t);};
+ const calls=[];
+ const st=await runAnalysis(env,{fetcher:fakeAnthropic({calls}),bundle,maxCalls:1});
+ assert.deepEqual(st.generated.map(g=>g.month),[months.at(-2)]);
+ assert.equal(calls.filter(c=>c.url.endsWith('/v1/messages')).length,1,'no paid call for the unreadable month');
+ assert.equal(env.DATA.m.has(`analysis:${latest}`),false);
+ assert.deepEqual(st.errors.map(e=>e.month),[latest]);assert.match(st.errors[0].error,/KV get failed/);
+ assert.equal(st.state,'partial_failure');
+ assert.deepEqual(JSON.parse(env.DATA.m.get('analysis-status')),st);
+});

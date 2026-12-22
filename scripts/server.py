@@ -5,6 +5,7 @@
 - 静的ファイル配信（web/・data/・config/ と Chart.js 本体のみ。.env・.git・scripts 等は配信しない）:
   / で web/ にリダイレクト、/web/ でダッシュボード。
 - GET  /api/analysis?month=YYYY-MM  : その月のAIレポートを返す（無ければ404）。
+                                       公開モード（--public）では常に404。
                                        month省略時は最新（latest.json）。
 - POST /api/analysis/generate       : その月のレポートを生成（最安モデル）。
                                        既に保管済みなら 409（再生成しない）。
@@ -51,6 +52,34 @@ STATIC_MOUNTS = (
 VENDOR_FILES = {
     "/vendor/chart.umd.js": ROOT / "node_modules" / "chart.js" / "dist" / "chart.umd.js",
 }
+# 公開モードで配信する data/ のファイル。公開ビルド（scripts/build.mjs の dist/data）と同じ範囲で、
+# 起動時に public_data_files() で設定する。S&P 500 は系列を出さず Worker と同じ応答を返す。
+PUBLIC_DATA_FILES = frozenset()
+SP500_PATH = "/data/sp500_monthly.json"
+SP500_PUBLIC = {"series": [], "source_url": "https://fred.stlouisfed.org/series/SP500", "status": "external-link"}
+
+
+def public_data_files():
+    config = json.loads((ROOT / "config" / "indicators.json").read_text(encoding="utf-8"))
+    return frozenset(["manifest.json"] + [f"{ind['key']}.json" for ind in config["indicators"]])
+
+
+def public_data_ok(name):
+    """公開モードで data/<name> を配信してよいか。scripts/build.mjs と同じく、mode が "fred" 以外（サンプル等）は公開しない。
+    系列ファイルは manifest の該当指標が status "ok" のときだけ許可する（取得失敗時は以前のサンプルが残り得るため）。
+    起動後にデータが差し替わっても効くよう、リクエストごとに確認する。"""
+    try:
+        manifest = json.loads((ROOT / "data" / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(manifest, dict) or manifest.get("mode") != "fred":
+        return False
+    if name == "manifest.json":
+        return True
+    indicators = manifest.get("indicators")
+    return isinstance(indicators, list) and any(
+        isinstance(ind, dict) and f"{ind.get('key')}.json" == name and ind.get("status") == "ok"
+        for ind in indicators)
 
 
 def _inside(path, base):
@@ -59,6 +88,20 @@ def _inside(path, base):
         return True
     except ValueError:
         return False
+
+
+def safe_file(path, base):
+    """実際に開くファイルを検証し、リンク解決後のパスを返す。配信できないものは None。
+    解決後のパスが base 配下で、ROOT からの相対パスにドットで始まる要素がない通常ファイルだけを許可する。"""
+    try:
+        real = path.resolve(strict=True)
+        if not _inside(real, base) or not _inside(real, ROOT) or not real.is_file():
+            return None
+    except (OSError, RuntimeError, ValueError):  # 存在しない・リンク循環・解決失敗
+        return None
+    if any(part.startswith(".") for part in real.relative_to(ROOT).parts):
+        return None
+    return real
 
 
 def resolve_static(url_path):
@@ -72,22 +115,26 @@ def resolve_static(url_path):
     if any(s.startswith(".") for s in segments):
         return None
     if path in VENDOR_FILES:
-        target = VENDOR_FILES[path]
-        return target if target.is_file() else None
+        return safe_file(VENDOR_FILES[path], VENDOR_FILES[path].parent)
     for prefix, base in STATIC_MOUNTS:
         if path == prefix.rstrip("/") or path.startswith(prefix):
             rel = path[len(prefix):]
             break
     else:
         base, rel = ROOT / "web", path.lstrip("/")
-    base = base.resolve()
-    target = (base / rel).resolve()  # シンボリックリンクも解決してから判定
-    if not _inside(target, base):
+    target = base / rel
+    try:
+        if target.is_dir():
+            target = target / "index.html"
+    except OSError:
         return None
-    if target.is_dir():
-        index = target / "index.html"
-        return index if index.is_file() else None
-    return target if target.is_file() else None
+    real = safe_file(target, base)
+    if real and PUBLIC_MODE and base == ROOT / "data":
+        # リンク解決後の名前で判定する（許可名のリンクが非公開ファイルを指す場合も拒否）
+        name = real.relative_to(base).as_posix()
+        if name not in PUBLIC_DATA_FILES or not public_data_ok(name):
+            return None
+    return real
 
 
 def allowed_hosts():
@@ -139,6 +186,11 @@ class Handler(SimpleHTTPRequestHandler):
             self.end_headers()
             return
 
+        # 公開モードでは data/analysis/ の個人用ファイルをAPI経由でも返さない
+        if PUBLIC_MODE and path in ("/api/analysis", "/api/analysis/months"):
+            self._json(404, {"status": "not_found"})
+            return
+
         if path == "/api/analysis":
             qs = parse_qs(parsed.query)
             month = (qs.get("month") or [None])[0]
@@ -146,9 +198,8 @@ class Handler(SimpleHTTPRequestHandler):
                 self._json(400, {"status": "bad_request", "message": "month は YYYY-MM 形式で指定してください。"})
                 return
             fname = f"{month}.json" if month else "latest.json"
-            base = ANALYSIS_DIR.resolve()
-            fpath = (base / fname).resolve()
-            if _inside(fpath, base) and fpath.is_file():
+            fpath = safe_file(ANALYSIS_DIR / fname, ANALYSIS_DIR)
+            if fpath:
                 self._json(200, json.loads(fpath.read_text(encoding="utf-8")))
             else:
                 self._json(404, {"status": "not_found", "month": month})
@@ -156,7 +207,13 @@ class Handler(SimpleHTTPRequestHandler):
 
         if path == "/api/analysis/months":
             idx = ANALYSIS_DIR / "index.json"
-            self._json(200, json.loads(idx.read_text(encoding="utf-8")) if idx.exists() else {"months": []})
+            fpath = safe_file(idx, ANALYSIS_DIR)
+            if fpath:
+                self._json(200, json.loads(fpath.read_text(encoding="utf-8")))
+            elif idx.is_symlink() or idx.exists():  # あるが配信できない（範囲外へのリンク・循環など）
+                self._json(404, {"status": "not_found"})
+            else:
+                self._json(200, {"months": []})
             return
 
         if path == "/api/config":
@@ -168,7 +225,11 @@ class Handler(SimpleHTTPRequestHandler):
             self._json(404, {"status": "not_found"})
             return
 
-        # それ以外は許可したディレクトリの静的ファイルだけ（どのモードでも同じ）
+        if PUBLIC_MODE and path == SP500_PATH:
+            self._json(200, SP500_PUBLIC)
+            return
+
+        # それ以外は許可したディレクトリの静的ファイルだけ（公開モードの data/ は公開ビルドと同じ範囲）
         return self._serve_static(path, super().do_GET)
 
     def do_HEAD(self):
@@ -247,9 +308,11 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 def main():
-    global PUBLIC_MODE, PORT
+    global PUBLIC_MODE, PORT, PUBLIC_DATA_FILES
     args = [a for a in sys.argv[1:]]
     PUBLIC_MODE = "--public" in args
+    if PUBLIC_MODE:
+        PUBLIC_DATA_FILES = public_data_files()
     ports = [a for a in args if a.isdigit()]
     port = PORT = int(ports[0]) if ports else 8000
 
@@ -259,7 +322,7 @@ def main():
 
     if PUBLIC_MODE:
         print("=" * 60)
-        print("【公開モード】閲覧専用 — AIレポート生成APIは無効・配信は web/ data/ config/ のみ")
+        print("【公開モード】閲覧専用 — AIレポート生成APIは無効・配信は web/ config/ と公開分の data/ のみ")
         print("=" * 60)
         print(f"待ち受け: http://{host}:{port}/web/  （全インターフェイス）")
         print("外部公開には cloudflared 等のトンネルを併用してください。")
